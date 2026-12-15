@@ -116,7 +116,10 @@ const SVSM_REQ_PARTTEST_DICE_ATTEST: u32 = 6;
 ///
 /// Out, on success and on every error: rcx = AP_DESTROY ticks, rdx = ticks
 /// from the first RMPADJUST on the VMSA to success, r8 = pages revoked
-/// (bits 0-15) | FAIL_INUSE retries (16-47) | AP_DESTROY refused (63).
+/// (bits 0-15) | FAIL_INUSE retries (16-47) | AP_DESTROY refused (63). With
+/// `RETIRE_ERR_PAGE_REVOKE` r8 also carries the VMPLs that may still reach
+/// a page (bits 48-51, bit n for VMPL n) and the held pages a retry cannot
+/// revoke (52-61). The held pages are the count less the pages revoked.
 ///
 /// Errors: INVALID_PARAMETER (not a guest-created in-use VMSA, the caller's
 /// own vCPU, or a bad list), INVALID_ADDRESS (a list entry is not a guest
@@ -129,7 +132,8 @@ const RETIRE_MAX_PAGES: usize = PAGE_SIZE / 8 - 1;
 const RETIRE_ERR_AP_DESTROY: u64 = 0x100;
 /// RMPADJUST on the VMSA failed, nothing revoked. rdx = status.
 const RETIRE_ERR_VMSA_ADJUST: u64 = 0x101;
-/// Retired, but revoking a partition page failed. rdx = index | status << 32.
+/// Retired, but revoking some partition pages failed. Every page was still
+/// tried. rdx = index of the first that failed | its status << 32.
 const RETIRE_ERR_PAGE_REVOKE: u64 = 0x102;
 /// Retired and pages revoked, but the scrubbed VMSA page stays revoked from
 /// the guest. rdx = status.
@@ -153,7 +157,8 @@ const SVSM_REQ_PARTTEST_START_VCPU: u32 = 8;
 /// retry window in TSC ticks (0 for none). Out: rcx = slot index.
 const SVSM_REQ_PARTTEST_WATCHDOG_ARM: u32 = 9;
 /// One watchdog period (`watchdog::watchdog_tick`). Only the first vCPU that
-/// ticks may tick again. Out: rcx = armed slots checked, rdx = slots whose
+/// ticks may tick again, and a vCPU a live slot watches cannot be that first
+/// one (`WATCHDOG_ERR_NOT_WATCHDOG_CPU`). Out: rcx = armed slots checked, rdx = slots whose
 /// vCPU was retired in this tick (bitmask), r8 = VMPL0 ticks spent (bits
 /// 0-31) | slots that finished with an error (bitmask) << 32 | slots whose
 /// retire failed and is retried next tick (bitmask) << 48. A slot retired
@@ -162,7 +167,10 @@ const SVSM_REQ_PARTTEST_WATCHDOG_TICK: u32 = 10;
 /// Write one slot's record to a 4K guest page. In: rcx = slot, rdx = page.
 /// The record is `WATCHDOG_STATUS_WORDS` u64s, laid out in `watchdog_status`.
 const SVSM_REQ_PARTTEST_WATCHDOG_STATUS: u32 = 11;
-/// Free a slot that is armed, reclaimed or failed. In: rcx = slot.
+/// Free a slot that is armed, reclaimed or failed. In: rcx = slot. A slot
+/// whose vCPU was retired but whose pages are still held (states 7 and 8)
+/// has its held pages revoked once more first, and is freed only if that
+/// revokes every one. Otherwise `WATCHDOG_ERR_PAGES_HELD`.
 const SVSM_REQ_PARTTEST_WATCHDOG_DISARM: u32 = 12;
 /// Arm one injected failure at a named step of the retire, START_VCPU or
 /// watchdog paths (`faultinj`), so their error paths can be driven on
@@ -173,7 +181,11 @@ const SVSM_REQ_PARTTEST_WATCHDOG_DISARM: u32 = 12;
 /// results the retire sees, u64::MAX for all of them). r8 bits 0-31 = hits at the
 /// step to let through first, bits 32-63 = how many hits fail (0 means 1).
 /// Out: rcx = the step of the fault this replaces (0 if none), rdx = how
-/// many times it fired, r8 = failures it had left.
+/// many times it fired, r8 = failures it had left. To fail the partition
+/// page revoke at index 0 (the 19 Nov case): step 5 (`PageRevoke`), rdx =
+/// the status (6 for a 2M page a retry cannot fix, u64::MAX for a mapping
+/// failure it can), r8 = 1 << 32. Step 12 (`PageRevokeVmpl`) fails one VMPL
+/// of one page instead.
 const SVSM_REQ_PARTTEST_FAULT_INJECT: u32 = 13;
 /// AP_CREATE refused by the host. rdx = SW_EXITINFO1, or u64::MAX if the GHCB
 /// answer was malformed.
@@ -184,7 +196,10 @@ const WATCHDOG_ERR_NOT_WATCHDOG_CPU: u64 = 0x120;
 const WATCHDOG_ERR_FULL: u64 = 0x121;
 /// The VMSA is already watched.
 const WATCHDOG_ERR_ALREADY_WATCHED: u64 = 0x122;
-const WATCHDOG_STATUS_WORDS: usize = 26;
+/// Disarm refused: the slot's vCPU is retired but some of its pages are
+/// still reachable, and revoking them again failed.
+const WATCHDOG_ERR_PAGES_HELD: u64 = 0x123;
+const WATCHDOG_STATUS_WORDS: usize = 27;
 /// ARM rdx: a retry policy is given (otherwise the default).
 const ARM_POLICY_SET: u64 = 1 << 63;
 /// ARM rdx: never force, end `Failed` when the plain retries are used up.
@@ -385,6 +400,7 @@ fn retire_vcpu(params: &mut RequestParams) -> Result<(), SvsmReqError> {
         },
         force: params.r8 & (1u64 << 63) != 0,
         log: true,
+        ..RetireOptions::default()
     };
     params.rcx = 0;
     params.rdx = 0;
@@ -417,6 +433,9 @@ fn retire_vcpu(params: &mut RequestParams) -> Result<(), SvsmReqError> {
     params.r8 = (stats.pages_revoked as u64 & 0xffff)
         | (stats.inuse_retries & 0xffff_ffff) << 16
         | u64::from(stats.ap_destroy_refused) << 63;
+    if let Err(RetireError::PageRevoke(f)) = res {
+        params.r8 |= u64::from(f.vmpls & 0xf) << 48 | (f.stuck as u64 & 0x3ff) << 52;
+    }
 
     res.map_err(|e| {
         log::info!("parttest: retire of VMSA {vmsa_pa:#x} failed: {e:?}");
@@ -436,8 +455,8 @@ fn retire_vcpu(params: &mut RequestParams) -> Result<(), SvsmReqError> {
                 params.rdx = status;
                 SvsmReqError::protocol(RETIRE_ERR_VMSA_ADJUST)
             }
-            RetireError::PageRevoke { index, status } => {
-                params.rdx = index as u64 | status << 32;
+            RetireError::PageRevoke(f) => {
+                params.rdx = f.index as u64 | f.status << 32;
                 SvsmReqError::protocol(RETIRE_ERR_PAGE_REVOKE)
             }
             RetireError::VmsaRelease(status) => {
@@ -512,6 +531,7 @@ fn watchdog_err(e: WatchdogError, params: &mut RequestParams) -> SvsmReqError {
             SvsmReqError::invalid_parameter()
         }
         WatchdogError::AlreadyWatched => SvsmReqError::protocol(WATCHDOG_ERR_ALREADY_WATCHED),
+        WatchdogError::PagesHeld => SvsmReqError::protocol(WATCHDOG_ERR_PAGES_HELD),
         WatchdogError::Full => SvsmReqError::protocol(WATCHDOG_ERR_FULL),
         WatchdogError::NotWatchdogCpu => SvsmReqError::protocol(WATCHDOG_ERR_NOT_WATCHDOG_CPU),
     }
@@ -572,7 +592,7 @@ fn retire_error_code(e: RetireError) -> u64 {
         RetireError::ApDestroy(c) => (4, c),
         RetireError::Busy(r) => (5, r),
         RetireError::VmsaAdjust(s) => (6, s),
-        RetireError::PageRevoke { index, status } => (7, index as u64 | status << 16),
+        RetireError::PageRevoke(f) => (7, f.index as u64 | f.status << 16),
         RetireError::VmsaRelease(s) => (8, s),
     };
     code << 8 | (detail & 0xffff_ffff) << 32
@@ -590,6 +610,8 @@ fn slot_state_code(state: SlotState, force_next: bool) -> u64 {
         SlotState::Failed(e) => 4 | retire_error_code(e),
         SlotState::Retrying(e) => 5 | retire_error_code(e) | u64::from(force_next) << 16,
         SlotState::ReclaimedPartly(e) => 6 | retire_error_code(e),
+        SlotState::Revoking(e) => 7 | retire_error_code(e),
+        SlotState::Held(e) => 8 | retire_error_code(e),
     }
 }
 
@@ -640,6 +662,11 @@ fn watchdog_status_call(params: &mut RequestParams) -> Result<(), SvsmReqError> 
         s.policy.window,
         // 25: first failed attempt's error, 0 if none.
         s.first_error.map_or(0, retire_error_code),
+        // 26: pages still held (bits 0-15) | page revoke retries << 16 |
+        // VMPLs that may still reach one of them << 48 (bit n for VMPL n).
+        (s.pages_held as u64 & 0xffff)
+            | u64::from(s.revoke_retries) << 16
+            | u64::from(s.held_vmpls & 0xf) << 48,
     ];
     let guard = PerCPUPageMappingGuard::create_4k(out_pa)?;
     guard
