@@ -591,6 +591,10 @@ pub(crate) fn watchdog_tick() -> Result<TickReport, WatchdogError> {
                 inuse_deadline: WATCHDOG_INUSE_DEADLINE,
                 force: a.force,
                 log: false,
+                // The VMPL the target's VMSA says. A slot that must only ever
+                // retire a partition vCPU would store that VMPL at arm and
+                // set it here.
+                ..RetireOptions::default()
             };
             let started = rdtsc();
             let res = retire_guest_vcpu(a.vmsa_pa, &a.pages, &opts);

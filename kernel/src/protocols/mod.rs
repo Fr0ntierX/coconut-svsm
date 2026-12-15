@@ -58,6 +58,7 @@ pub mod errors;
 pub mod faultinj;
 #[cfg(feature = "parttest")]
 pub mod parttest;
+pub mod revoke;
 #[cfg(feature = "uefivars")]
 pub mod uefivars;
 #[cfg(feature = "vtpm")]

@@ -385,6 +385,7 @@ fn retire_vcpu(params: &mut RequestParams) -> Result<(), SvsmReqError> {
         },
         force: params.r8 & (1u64 << 63) != 0,
         log: true,
+        ..RetireOptions::default()
     };
     params.rcx = 0;
     params.rdx = 0;

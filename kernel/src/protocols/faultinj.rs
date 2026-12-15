@@ -47,8 +47,9 @@ pub(crate) enum FaultStep {
     /// Revoking a partition page returns the armed value without running.
     /// Every page is one hit, so `skip` picks the page index.
     PageRevoke = 5,
-    /// The first RMPADJUST that hands the old VMSA page back (VMPL3 none)
-    /// returns the armed value without running.
+    /// The RMPADJUSTs that hand the old VMSA page back (VMPL3 none for a
+    /// guest VMPL target, every guest VMPL other than the target in general)
+    /// return the armed value without running.
     ReleaseVmpl3 = 6,
     /// The old VMSA page looks read-only in the host's mapping, so it is not
     /// scrubbed.
