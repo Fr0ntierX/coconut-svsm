@@ -32,6 +32,16 @@
 // for the reclaim. That is why force comes last, after the host has refused
 // every plain attempt, and why a slot can be armed without it.
 //
+// A retire whose vCPU is gone but whose partition pages are not all revoked
+// keeps the slot out of reuse (`Revoking`, then `Held`). Later ticks retry the
+// held pages alone, under the same bound and window. Force has no page
+// revoke counterpart: the only stronger revoke, RMPADJUST at 2M, would also
+// take access to the neighbouring pages, which the partition may not own. A
+// slot whose retries run out, or whose pages fail in a way a retry cannot
+// change, stays `Held`. Disarm then revokes once more and frees the slot only
+// if every page is revoked, so a slot is never handed back with pages still
+// reachable.
+//
 // The kernel must keep a watched vCPU out of its own IPI and NMI targets for
 // as long as it is watched, because a stuck vCPU cannot run an offline
 // handshake, and an NMI to a retired vCPU stops the VM.
@@ -58,8 +68,8 @@ use crate::error::SvsmError;
 use crate::locking::SpinLock;
 use crate::mm::{PerCPUPageMappingGuard, valid_phys_region};
 use crate::protocols::core::{
-    RETIRE_DEFAULT_INUSE_DEADLINE, RetireError, RetireOptions, RetireStats, first_invalid_page,
-    retire_guest_vcpu,
+    RETIRE_DEFAULT_INUSE_DEADLINE, RetireError, RetireOptions, RetireStats, RevokeFailure,
+    first_invalid_page, retire_guest_vcpu_held, revoke_partition_pages,
 };
 use crate::types::PAGE_SIZE;
 use crate::utils::MemoryRegion;
@@ -83,17 +93,22 @@ const WATCHDOG_INUSE_DEADLINE: u64 = RETIRE_DEFAULT_INUSE_DEADLINE / 10;
 const _: () = assert!(WATCHDOG_SLOTS <= 16);
 
 /// What a slot does when a reclaim fails with an error a retry can help
-/// (`ApDestroy`, `Busy`, `NoMapping`).
+/// (`ApDestroy`, `Busy`, `NoMapping`), or when the vCPU is retired but some
+/// partition pages are still reachable (`PageRevoke`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RetryPolicy {
-    /// Plain retries after the first failed attempt, one per tick.
+    /// Plain retries after the first failed attempt, one per tick. The page
+    /// revoke retries after a `PageRevoke` get the same number again.
     pub retries: u16,
     /// Also stop the plain retries once this many TSC ticks have passed
-    /// since the reclaim was decided. 0 means no time bound.
+    /// since the reclaim was decided, and the page revoke retries once this
+    /// many have passed since the first revoke failed. 0 means no time
+    /// bound.
     pub window: u64,
     /// After the plain retries, try once more with `RetireOptions::force`.
     /// Without it the slot ends `Failed`. Force on a vCPU the host still
-    /// runs stops the VM, see the module comment.
+    /// runs stops the VM, see the module comment. Page revoke retries have
+    /// no forced attempt.
     pub force: bool,
 }
 
@@ -112,8 +127,15 @@ impl Default for RetryPolicy {
 enum AfterFailure {
     /// Try again on the next tick, with force if set.
     Retry { force: bool },
-    /// The vCPU is retired but the clean-up after it failed. Retrying the
-    /// retire would only be refused, so the slot is finished.
+    /// The vCPU is retired but some partition pages are still reachable.
+    /// Revoke those again on the next tick.
+    RetryRevoke,
+    /// The vCPU is retired but some partition pages are still reachable,
+    /// and no tick will try them again. The slot stays out of reuse.
+    Held,
+    /// The vCPU is retired and every page revoked, but handing the old VMSA
+    /// page back failed. Retrying the retire would only be refused, so the
+    /// slot is finished.
     Gone,
     /// Give up. A retry cannot help, or the bound and the forced attempt are
     /// used up.
@@ -131,8 +153,10 @@ fn after_failure(
     policy: &RetryPolicy,
 ) -> AfterFailure {
     match e {
-        // After the VMSA RMPADJUST, so the vCPU can never run again.
-        RetireError::PageRevoke { .. } | RetireError::VmsaRelease(_) => AfterFailure::Gone,
+        // After the VMSA RMPADJUST, so the vCPU can never run again, forced
+        // or not. The held pages get their own retries.
+        RetireError::PageRevoke(f) => after_revoke_failure(f, 0, 0, policy),
+        RetireError::VmsaRelease(_) => AfterFailure::Gone,
         // The host refused, the RMPADJUST stayed busy, or a mapping failed.
         // None of these changed the RMP, so the next attempt starts clean.
         RetireError::ApDestroy(_) | RetireError::Busy(_) | RetireError::NoMapping => {
@@ -157,6 +181,27 @@ fn after_failure(
     }
 }
 
+/// Decide what follows a page revoke that left pages reachable, after the
+/// retire or after a revoke retry. `revoke_retries` revoke retries came
+/// before it, and `elapsed` TSC ticks have passed since the first revoke
+/// failed. Pages that fail only in ways a retry cannot change (a page
+/// validated at 2M, for one) are not retried at all.
+fn after_revoke_failure(
+    f: RevokeFailure,
+    revoke_retries: u32,
+    elapsed: u64,
+    policy: &RetryPolicy,
+) -> AfterFailure {
+    if f.retryable()
+        && revoke_retries < u32::from(policy.retries)
+        && (policy.window == 0 || elapsed < policy.window)
+    {
+        AfterFailure::RetryRevoke
+    } else {
+        AfterFailure::Held
+    }
+}
+
 /// Where a slot is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SlotState {
@@ -169,9 +214,18 @@ pub(crate) enum SlotState {
     /// reclaim goes ahead whatever the vCPU does next.
     Retrying(RetireError),
     Reclaimed,
-    /// The vCPU is retired, but revoking its pages or handing back its VMSA
-    /// page failed with this error. Finished, never retried.
+    /// The vCPU is retired and every page revoked, but handing back its
+    /// VMSA page failed with this error. Finished, never retried.
     ReclaimedPartly(RetireError),
+    /// The vCPU is retired, but some partition pages are still reachable,
+    /// and the next tick revokes them again. The error is the last revoke's.
+    Revoking(RetireError),
+    /// The vCPU is retired, but some partition pages are still reachable,
+    /// and no tick will try them again: the retries are used up, or every
+    /// held page failed in a way a retry cannot change. The error is the
+    /// last revoke's. Disarm revokes once more and frees the slot only if
+    /// that revokes every page.
+    Held(RetireError),
     /// The reclaim failed with this error and is not retried, either because
     /// a retry cannot help or because the policy's attempts are used up. See
     /// `RetireError` for what it left behind.
@@ -183,6 +237,12 @@ impl SlotState {
     /// cannot be armed again.
     fn live(self) -> bool {
         matches!(self, Self::Armed | Self::Reclaiming | Self::Retrying(_))
+    }
+
+    /// The vCPU is retired but some of its pages are still reachable. Such a
+    /// slot is never freed until they are revoked.
+    fn holds_pages(self) -> bool {
+        matches!(self, Self::Revoking(_) | Self::Held(_))
     }
 }
 
@@ -209,6 +269,9 @@ pub(crate) enum WatchdogError {
     NotWatchdogCpu,
     /// The heartbeat could not be read when arming.
     Read(SvsmError),
+    /// Disarm refused: the slot's vCPU is retired but some of its pages are
+    /// still reachable, and revoking them again failed.
+    PagesHeld,
 }
 
 /// One watched vCPU.
@@ -240,6 +303,12 @@ struct Slot {
     forced: bool,
     /// Error of the first failed attempt.
     first_error: Option<RetireError>,
+    /// Page revoke retries so far, after the retire left pages reachable.
+    revoke_retries: u32,
+    /// TSC at which the retire left pages reachable.
+    revoke_failed_at: u64,
+    /// Bit n set: VMPL n may still reach a held page, as of the last revoke.
+    held_vmpls: u8,
 }
 
 impl Slot {
@@ -269,6 +338,8 @@ impl Slot {
                 inuse_retries: 0,
                 pages_revoked: 0,
                 ap_destroy_refused: false,
+                vmsa_release_failed: None,
+                vmpl: 0,
             },
             policy: RetryPolicy {
                 retries: WATCHDOG_DEFAULT_RETRIES,
@@ -279,7 +350,33 @@ impl Slot {
             force_next: false,
             forced: false,
             first_error: None,
+            revoke_retries: 0,
+            revoke_failed_at: 0,
+            held_vmpls: 0,
         }
+    }
+
+    /// The state once every page is revoked, which can be after the retire
+    /// when its page revoke needed retries.
+    fn reclaimed_state(&self) -> SlotState {
+        match self.retire.vmsa_release_failed {
+            Some(s) => SlotState::ReclaimedPartly(RetireError::VmsaRelease(s)),
+            None => SlotState::Reclaimed,
+        }
+    }
+}
+
+/// The options every watchdog retire uses. The target VMPL is the default,
+/// the one the target's VMSA says, so a slot can watch a vCPU at any VMPL a
+/// registered guest VMSA can have. A slot that must only ever retire a
+/// partition vCPU would store that VMPL at arm and set it here. Revoke
+/// retries cover the VMPLs the retire did (`RetireStats::vmpl`).
+fn retire_options(force: bool) -> RetireOptions {
+    RetireOptions {
+        inuse_deadline: WATCHDOG_INUSE_DEADLINE,
+        force,
+        log: false,
+        ..RetireOptions::default()
     }
 }
 
@@ -339,6 +436,13 @@ pub(crate) struct SlotStatus {
     pub forced: bool,
     /// Error of the first failed attempt, if one failed.
     pub first_error: Option<RetireError>,
+    /// Partition pages some VMPL may still reach (only while `Revoking` or
+    /// `Held`).
+    pub pages_held: usize,
+    /// Page revoke retries so far.
+    pub revoke_retries: u32,
+    /// Bit n set: VMPL n may still reach a held page.
+    pub held_vmpls: u8,
     pub watchdog_ticks: u64,
     pub last_tick: u64,
 }
@@ -348,14 +452,15 @@ pub(crate) struct SlotStatus {
 pub(crate) struct TickReport {
     /// Armed slots whose heartbeat was checked.
     pub checked: u32,
-    /// Bit n set: slot n's vCPU was retired in this tick (`Reclaimed` or
-    /// `ReclaimedPartly`).
+    /// Bit n set: slot n's vCPU was retired in this tick, or its last held
+    /// pages were revoked in this tick.
     pub reclaimed: u64,
-    /// Bit n set: slot n finished with an error in this tick (`Failed`, or
-    /// `ReclaimedPartly`, which also sets its `reclaimed` bit).
+    /// Bit n set: slot n finished with an error in this tick (`Failed`,
+    /// `ReclaimedPartly`, or `Held`), or its vCPU was retired with pages
+    /// held. A retired vCPU also sets its `reclaimed` bit.
     pub failed: u64,
-    /// Bit n set: slot n's retire failed in this tick and is retried on the
-    /// next.
+    /// Bit n set: slot n's retire, or its page revoke, failed in this tick
+    /// and is retried on the next.
     pub retrying: u64,
     /// VMPL0 time for the whole tick, retires included.
     pub ticks: u64,
@@ -445,14 +550,67 @@ pub(crate) fn watchdog_arm(
 /// finished one (reclaimed or failed) is cleared. A retrying slot is dropped
 /// too, which gives up the reclaim and leaves the vCPU as the last attempt
 /// left it. A slot whose retire is running is refused.
+///
+/// A slot whose vCPU is retired but whose pages are still reachable
+/// (`Revoking` or `Held`) is freed only after its held pages are revoked
+/// once more, outside the table lock, and every one of them is. Otherwise it
+/// keeps them, and `PagesHeld` is returned. That is the way out of `Held`
+/// once whatever stopped the revoke is fixed, for example a 2M RMP entry
+/// the host has split.
 pub(crate) fn watchdog_disarm(index: usize) -> Result<(), WatchdogError> {
+    let (prev, vmsa_pa, vmpl, pages) = {
+        let mut wd = WATCHDOG.lock();
+        let slot = wd.slots.get_mut(index).ok_or(WatchdogError::BadSlot)?;
+        match slot.state {
+            SlotState::Free | SlotState::Reclaiming => return Err(WatchdogError::BadSlot),
+            s if s.holds_pages() => {
+                // Reclaiming keeps the tick and other disarms off the slot
+                // while the revoke runs.
+                slot.state = SlotState::Reclaiming;
+                (
+                    s,
+                    slot.vmsa_pa,
+                    u64::from(slot.retire.vmpl),
+                    core::mem::take(&mut slot.pages),
+                )
+            }
+            _ => {
+                *slot = Slot::free();
+                return Ok(());
+            }
+        }
+    };
+    // Room for every page to stay held, so the revoke never allocates.
+    let mut held: Vec<PhysAddr> = Vec::new();
+    if held.try_reserve_exact(pages.len()).is_err() {
+        // Nothing tried. The slot keeps its pages and its state.
+        let mut wd = WATCHDOG.lock();
+        let slot = &mut wd.slots[index];
+        slot.pages = pages;
+        slot.state = prev;
+        return Err(WatchdogError::PagesHeld);
+    }
+    let res = revoke_partition_pages(&pages, vmpl, u64::from(vmsa_pa), &mut |pa| held.push(pa));
     let mut wd = WATCHDOG.lock();
-    let slot = wd.slots.get_mut(index).ok_or(WatchdogError::BadSlot)?;
-    match slot.state {
-        SlotState::Free | SlotState::Reclaiming => Err(WatchdogError::BadSlot),
-        _ => {
+    let slot = &mut wd.slots[index];
+    match res {
+        Ok(_) => {
             *slot = Slot::free();
             Ok(())
+        }
+        Err(e) => {
+            if let RetireError::PageRevoke(f) = e {
+                slot.retire.pages_revoked += pages.len() - held.len();
+                slot.held_vmpls = f.vmpls;
+                slot.pages = held;
+            } else {
+                slot.pages = pages;
+            }
+            slot.state = match prev {
+                SlotState::Revoking(_) => SlotState::Revoking(e),
+                _ => SlotState::Held(e),
+            };
+            Err(WatchdogError::PagesHeld)
         }
     }
 }
@@ -481,6 +639,13 @@ pub(crate) fn watchdog_status(index: usize) -> Result<SlotStatus, WatchdogError>
         force_next: s.force_next,
         forced: s.forced,
         first_error: s.first_error,
+        pages_held: if s.state.holds_pages() {
+            s.pages.len()
+        } else {
+            0
+        },
+        revoke_retries: s.revoke_retries,
+        held_vmpls: s.held_vmpls,
         watchdog_ticks: wd.ticks,
         last_tick: wd.last_tick,
     })
@@ -491,8 +656,17 @@ struct Attempt {
     index: usize,
     vmsa_pa: PhysAddr,
     pages: Vec<PhysAddr>,
+    /// Gets the pages some VMPL may still reach. Its capacity covers every
+    /// page, so the retire never allocates.
+    held: Vec<PhysAddr>,
     force: bool,
-    /// Order within the tick: 0 first attempts, 1 plain retries, 2 forced.
+    /// The vCPU is already retired, and this attempt only revokes the pages
+    /// still held.
+    revoke: bool,
+    /// For a revoke retry, the VMPL the retire targeted.
+    vmpl: u64,
+    /// Order within the tick: 0 first attempts, 1 plain retries and page
+    /// revoke retries, 2 forced.
     pass: u8,
 }
 
@@ -506,6 +680,10 @@ struct Done {
     retries: u32,
     forced: bool,
     force_next: bool,
+    /// A page revoke retry, and how many pages it revoked.
+    revoke: Option<usize>,
+    /// Pages still held after the attempt.
+    held: usize,
 }
 
 /// One watchdog period, called from the watchdog vCPU. Checks every armed
@@ -517,7 +695,9 @@ struct Done {
 /// First attempts run before retries, and forced retries run last, so a slot
 /// whose host keeps refusing never delays a fresh reclaim, and a forced
 /// retire that may stop the VM comes after every other reclaim in the tick.
-/// One slot's failure never stops the others being checked or retired.
+/// Page revoke retries for slots whose vCPU is already retired run with the
+/// plain retries. One slot's failure never stops the others being checked
+/// or retired.
 pub(crate) fn watchdog_tick() -> Result<TickReport, WatchdogError> {
     let t0 = rdtsc();
     let me = this_cpu().get_cpu_index();
@@ -561,24 +741,36 @@ pub(crate) fn watchdog_tick() -> Result<TickReport, WatchdogError> {
                     0
                 }
                 SlotState::Retrying(_) if slot.force_next => 2,
-                SlotState::Retrying(_) => 1,
+                SlotState::Retrying(_) | SlotState::Revoking(_) => 1,
                 _ => continue,
             };
-            if attempts.try_reserve(1).is_err() {
+            // Room for every page to stay held, so the retire never
+            // allocates.
+            let mut held = Vec::new();
+            if attempts.try_reserve(1).is_err() || held.try_reserve_exact(slot.pages.len()).is_err()
+            {
                 // The slot keeps its state and is tried again next tick.
                 continue;
             }
+            let revoke = matches!(slot.state, SlotState::Revoking(_));
             // The retire takes the page list for the attempt. A failed
-            // attempt that will be retried puts it back.
+            // attempt that will be retried puts back the pages still held.
             attempts.push(Attempt {
                 index: i,
                 vmsa_pa: slot.vmsa_pa,
                 pages: core::mem::take(&mut slot.pages),
+                held,
                 force: slot.force_next,
+                revoke,
+                vmpl: u64::from(slot.retire.vmpl),
                 pass,
             });
             slot.state = SlotState::Reclaiming;
-            slot.attempts += 1;
+            if revoke {
+                slot.revoke_retries += 1;
+            } else {
+                slot.attempts += 1;
+            }
         }
     }
 
@@ -587,64 +779,124 @@ pub(crate) fn watchdog_tick() -> Result<TickReport, WatchdogError> {
     let mut done: Vec<Done> = Vec::new();
     for pass in 0..3 {
         for a in attempts.iter_mut().filter(|a| a.pass == pass) {
-            let opts = RetireOptions {
-                inuse_deadline: WATCHDOG_INUSE_DEADLINE,
-                force: a.force,
-                log: false,
-                // The VMPL the target's VMSA says. A slot that must only ever
-                // retire a partition vCPU would store that VMPL at arm and
-                // set it here.
-                ..RetireOptions::default()
-            };
+            let opts = retire_options(a.force);
             let started = rdtsc();
-            let res = retire_guest_vcpu(a.vmsa_pa, &a.pages, &opts);
+            let held = &mut a.held;
+            let mut on_held = |pa| held.push(pa);
+            let res = if a.revoke {
+                revoke_partition_pages(&a.pages, a.vmpl, u64::from(a.vmsa_pa), &mut on_held)
+                    .map(|_| RetireStats::default())
+                    .map_err(|e| (e, RetireStats::default()))
+            } else {
+                retire_guest_vcpu_held(a.vmsa_pa, &a.pages, &opts, &mut on_held)
+            };
+            // The pages some VMPL may still reach: the ones the revoke
+            // handed back, or every page if no revoke ran.
+            let remaining = match res {
+                Ok(_) => Vec::new(),
+                Err((RetireError::PageRevoke(_), _)) => core::mem::take(&mut a.held),
+                Err(_) => core::mem::take(&mut a.pages),
+            };
             let now = rdtsc();
             let bit = 1u64 << a.index;
             let mut wd = WATCHDOG.lock();
             let slot = &mut wd.slots[a.index];
-            slot.retire_started = started;
-            slot.forced |= a.force;
+            let revoked_now = if a.revoke {
+                a.pages.len().saturating_sub(remaining.len())
+            } else {
+                0
+            };
+            if a.revoke {
+                slot.retire.pages_revoked += revoked_now;
+            } else {
+                slot.retire_started = started;
+                slot.forced |= a.force;
+            }
+            // Whether this attempt retired the vCPU.
+            let retired = !a.revoke
+                && matches!(
+                    res,
+                    Ok(_) | Err((RetireError::PageRevoke(_) | RetireError::VmsaRelease(_), _))
+                );
+            if retired {
+                report.reclaimed |= bit;
+            }
             let (res, stats) = match res {
                 Ok(stats) => {
-                    slot.state = SlotState::Reclaimed;
+                    if !a.revoke {
+                        slot.retire = stats;
+                    }
+                    slot.held_vmpls = 0;
+                    slot.state = slot.reclaimed_state();
                     report.reclaimed |= bit;
+                    if matches!(slot.state, SlotState::ReclaimedPartly(_)) {
+                        report.failed |= bit;
+                    }
                     (Ok(()), stats)
                 }
                 Err((e, stats)) => {
-                    slot.first_error.get_or_insert(e);
-                    let elapsed = now.saturating_sub(slot.reclaim_decided);
-                    match after_failure(e, a.force, slot.attempts - 1, elapsed, &slot.policy) {
+                    if !a.revoke {
+                        slot.retire = stats;
+                        slot.first_error.get_or_insert(e);
+                    }
+                    let after = match e {
+                        RetireError::PageRevoke(f) => {
+                            slot.held_vmpls = f.vmpls;
+                            if !a.revoke {
+                                slot.revoke_failed_at = now;
+                            }
+                            let elapsed = now.saturating_sub(slot.revoke_failed_at);
+                            after_revoke_failure(f, slot.revoke_retries, elapsed, &slot.policy)
+                        }
+                        // A revoke retry that cannot run (a held page became
+                        // a VMSA or calling area) leaves every page held.
+                        _ if a.revoke => AfterFailure::Held,
+                        _ => {
+                            let elapsed = now.saturating_sub(slot.reclaim_decided);
+                            after_failure(e, a.force, slot.attempts - 1, elapsed, &slot.policy)
+                        }
+                    };
+                    slot.force_next = false;
+                    match after {
                         AfterFailure::Retry { force } => {
                             slot.state = SlotState::Retrying(e);
                             slot.force_next = force;
-                            slot.pages = core::mem::take(&mut a.pages);
                             report.retrying |= bit;
+                        }
+                        AfterFailure::RetryRevoke => {
+                            slot.state = SlotState::Revoking(e);
+                            report.retrying |= bit;
+                        }
+                        AfterFailure::Held => {
+                            slot.state = SlotState::Held(e);
+                            report.failed |= bit;
                         }
                         AfterFailure::Gone => {
                             slot.state = SlotState::ReclaimedPartly(e);
-                            slot.force_next = false;
-                            report.reclaimed |= bit;
                             report.failed |= bit;
                         }
                         AfterFailure::GiveUp => {
                             slot.state = SlotState::Failed(e);
-                            slot.force_next = false;
                             report.failed |= bit;
                         }
                     }
                     (Err(e), stats)
                 }
             };
-            slot.retire = stats;
+            // A retrying slot gets back the pages its next attempt needs,
+            // and a slot that still holds pages keeps the list of them.
+            slot.pages = remaining;
             let entry = Done {
                 index: a.index,
                 vmsa_pa: a.vmsa_pa,
                 res,
-                stats,
+                stats: if a.revoke { slot.retire } else { stats },
                 state: slot.state,
                 retries: slot.attempts - 1,
                 forced: a.force,
                 force_next: slot.force_next,
+                revoke: a.revoke.then_some(revoked_now),
+                held: slot.pages.len(),
             };
             drop(wd);
             if done.try_reserve(1).is_ok() {
@@ -663,6 +915,23 @@ pub(crate) fn watchdog_tick() -> Result<TickReport, WatchdogError> {
             (true, false) => ", forced attempt",
             _ => "",
         };
+        if let Some(revoked) = d.revoke {
+            match d.res {
+                Ok(()) => log::info!(
+                    "watchdog: slot {i} VMSA {vmsa_pa:#x} page revoke retry revoked the last {revoked} held pages"
+                ),
+                Err(e) => log::warn!(
+                    "watchdog: slot {i} VMSA {vmsa_pa:#x} page revoke retry revoked {revoked}, {} still held: {e:?}{}",
+                    d.held,
+                    if matches!(d.state, SlotState::Held(_)) {
+                        ", no more retries"
+                    } else {
+                        ", next tick"
+                    }
+                ),
+            }
+            continue;
+        }
         match (d.res, d.state) {
             (Ok(()), _) => log::info!(
                 "watchdog: slot {i} VMSA {vmsa_pa:#x} retired after {} retries{how}: ap_destroy {} lock {} vmsa {} total {} ticks, inuse {}, pages {}",
@@ -683,6 +952,16 @@ pub(crate) fn watchdog_tick() -> Result<TickReport, WatchdogError> {
                 "watchdog: slot {i} VMSA {vmsa_pa:#x} retired after {} retries{how}, clean-up failed: {e:?}, pages {}",
                 d.retries,
                 s.pages_revoked,
+            ),
+            (Err(e), SlotState::Revoking(_) | SlotState::Held(_)) => log::warn!(
+                "watchdog: slot {i} VMSA {vmsa_pa:#x} retired after {} retries{how}, but {} pages still held: {e:?}{}",
+                d.retries,
+                d.held,
+                if matches!(d.state, SlotState::Held(_)) {
+                    ", no retries left, slot kept"
+                } else {
+                    ", revoke retried next tick"
+                }
             ),
             (Err(e), _) => log::warn!(
                 "watchdog: slot {i} VMSA {vmsa_pa:#x} retire failed: {e:?} after {} retries{how}, giving up",
@@ -760,18 +1039,85 @@ mod tests {
         );
     }
 
-    #[test]
-    fn errors_after_the_vmsa_rmpadjust_finish_the_slot() {
-        for e in [
-            RetireError::PageRevoke {
-                index: 0,
-                status: 6,
-            },
-            RetireError::VmsaRelease(2),
-        ] {
-            assert_eq!(after_failure(e, false, 0, 0, &P), AfterFailure::Gone);
-            assert_eq!(after_failure(e, true, 3, 0, &P), AfterFailure::Gone);
+    /// `held` pages held, `stuck` of them failing in ways a retry cannot fix.
+    fn held(held: usize, stuck: usize) -> RevokeFailure {
+        RevokeFailure {
+            index: 0,
+            status: if stuck == held { 6 } else { u64::MAX },
+            held,
+            stuck,
+            vmpls: 0b1100,
         }
+    }
+
+    #[test]
+    fn a_failed_vmsa_release_finishes_the_slot() {
+        let e = RetireError::VmsaRelease(2);
+        assert_eq!(after_failure(e, false, 0, 0, &P), AfterFailure::Gone);
+        assert_eq!(after_failure(e, true, 3, 0, &P), AfterFailure::Gone);
+    }
+
+    #[test]
+    fn held_pages_are_retried_whatever_the_retire_used() {
+        // The retire's own retries and force do not use up the revoke
+        // retries: the vCPU is gone either way.
+        let e = RetireError::PageRevoke(held(1, 0));
+        assert_eq!(after_failure(e, false, 0, 0, &P), AfterFailure::RetryRevoke);
+        assert_eq!(after_failure(e, true, 3, 0, &P), AfterFailure::RetryRevoke);
+    }
+
+    #[test]
+    fn page_revoke_retries_are_bounded_then_held() {
+        let f = held(2, 1);
+        assert_eq!(after_revoke_failure(f, 0, 0, &P), AfterFailure::RetryRevoke);
+        assert_eq!(after_revoke_failure(f, 1, 0, &P), AfterFailure::RetryRevoke);
+        assert_eq!(after_revoke_failure(f, 2, 0, &P), AfterFailure::Held);
+        let w = RetryPolicy {
+            retries: 1000,
+            window: 100,
+            ..P
+        };
+        assert_eq!(
+            after_revoke_failure(f, 5, 99, &w),
+            AfterFailure::RetryRevoke
+        );
+        assert_eq!(after_revoke_failure(f, 5, 100, &w), AfterFailure::Held);
+        let none = RetryPolicy { retries: 0, ..P };
+        assert_eq!(after_revoke_failure(f, 0, 0, &none), AfterFailure::Held);
+    }
+
+    #[test]
+    fn pages_a_retry_cannot_fix_are_held_at_once() {
+        // Every held page is 2M-validated (FAIL_SIZEMISMATCH everywhere).
+        let e = RetireError::PageRevoke(held(3, 3));
+        assert_eq!(after_failure(e, false, 0, 0, &P), AfterFailure::Held);
+        assert_eq!(
+            after_revoke_failure(held(1, 1), 0, 0, &P),
+            AfterFailure::Held
+        );
+    }
+
+    #[test]
+    fn a_slot_with_held_pages_stays_out_of_reuse() {
+        let mut s = Slot::free();
+        for st in [
+            SlotState::Revoking(RetireError::PageRevoke(held(1, 0))),
+            SlotState::Held(RetireError::PageRevoke(held(1, 1))),
+        ] {
+            assert!(st.holds_pages());
+            assert!(!st.live());
+            assert_ne!(st, SlotState::Free);
+        }
+        assert!(!SlotState::Reclaimed.holds_pages());
+        assert!(!SlotState::ReclaimedPartly(RetireError::VmsaRelease(0)).holds_pages());
+        // Once the last pages are revoked, a VMSA release that failed on the
+        // retire still shows.
+        assert_eq!(s.reclaimed_state(), SlotState::Reclaimed);
+        s.retire.vmsa_release_failed = Some(0);
+        assert_eq!(
+            s.reclaimed_state(),
+            SlotState::ReclaimedPartly(RetireError::VmsaRelease(0))
+        );
     }
 
     #[test]

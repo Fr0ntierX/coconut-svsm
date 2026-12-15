@@ -44,8 +44,13 @@ pub(crate) enum FaultStep {
     VmsaInuse = 3,
     /// RMPADJUST on the VMSA returns the armed value without running.
     VmsaAdjust = 4,
-    /// Revoking a partition page returns the armed value without running.
-    /// Every page is one hit, so `skip` picks the page index.
+    /// Revoking a partition page returns the armed value at every VMPL
+    /// without running, as a page validated at 2M does with
+    /// FAIL_SIZEMISMATCH. Every page the retire or a watchdog revoke retry
+    /// tries is one hit, so `skip` 0 and `count` 1 fail index 0 alone, and
+    /// the other pages are still revoked. A retry tries only the pages still
+    /// held, so on a one-page list `count` n fails the retire and the first
+    /// n - 1 retries.
     PageRevoke = 5,
     /// The RMPADJUSTs that hand the old VMSA page back (VMPL3 none for a
     /// guest VMPL target, every guest VMPL other than the target in general)
@@ -63,6 +68,11 @@ pub(crate) enum FaultStep {
     HeartbeatRead = 10,
     /// Arming a watchdog slot finds no free slot.
     WatchdogFull = 11,
+    /// One partition page RMPADJUST, for one page and one VMPL, returns the
+    /// armed value without running. Each page is one hit per VMPL the
+    /// revoke covers (VMPL2 then VMPL3 for the default target), so `skip` 1
+    /// fails page 0 at VMPL3 alone and leaves its VMPL2 revoke to run.
+    PageRevokeVmpl = 12,
 }
 
 impl FaultStep {
@@ -79,6 +89,7 @@ impl FaultStep {
             9 => Self::ApCreate,
             10 => Self::HeartbeatRead,
             11 => Self::WatchdogFull,
+            12 => Self::PageRevokeVmpl,
             _ => return None,
         })
     }
@@ -204,7 +215,8 @@ mod tests {
         assert_eq!(prev.fired, 1);
         assert_eq!(prev.remaining, 4);
         assert_eq!(fault_hit(FaultStep::VmsaInuse), None);
-        assert_eq!(FaultStep::from_code(12), None);
+        assert_eq!(FaultStep::from_code(12), Some(FaultStep::PageRevokeVmpl));
+        assert_eq!(FaultStep::from_code(13), None);
 
         // Keyed: other keys and unkeyed sites pass and do not use the skip.
         fault_arm(Some(Fault {

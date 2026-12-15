@@ -19,7 +19,8 @@ use crate::protocols::SVSM_UEFI_MM_PROTOCOL;
 use crate::protocols::apic::{APIC_PROTOCOL_VERSION_MAX, APIC_PROTOCOL_VERSION_MIN};
 use crate::protocols::attest::{ATTEST_PROTOCOL_VERSION_MAX, ATTEST_PROTOCOL_VERSION_MIN};
 use crate::protocols::errors::SvsmReqError;
-use crate::protocols::revoke::resolve_target_vmpl;
+pub(crate) use crate::protocols::revoke::RevokeFailure;
+use crate::protocols::revoke::{resolve_target_vmpl, revoke_page_with, revoke_pages_with};
 #[cfg(feature = "uefivars")]
 use crate::protocols::uefivars::{UEFI_MM_PROTOCOL_VERSION_MAX, UEFI_MM_PROTOCOL_VERSION_MIN};
 use crate::protocols::{
@@ -289,10 +290,17 @@ pub(crate) struct RetireStats {
     pub total_ticks: u64,
     /// RMPADJUST calls on the VMSA that returned FAIL_INUSE.
     pub inuse_retries: u64,
-    /// Partition pages revoked.
+    /// Partition pages revoked at every VMPL the revoke covers.
     pub pages_revoked: usize,
     /// The host refused AP_DESTROY and `force` was set.
     pub ap_destroy_refused: bool,
+    /// The old VMSA page was not handed back, with the status
+    /// `RetireError::VmsaRelease` carries. Set even when a
+    /// `RetireError::PageRevoke` is the error returned, which hides it.
+    pub vmsa_release_failed: Option<u64>,
+    /// The VMPL the retire targeted, 0 if it stopped before it knew. A
+    /// retry of the page revoke covers the same VMPLs.
+    pub vmpl: u8,
 }
 
 /// Why [`retire_guest_vcpu`] stopped. Every error before `PageRevoke` leaves
@@ -322,12 +330,14 @@ pub(crate) enum RetireError {
     Busy(u64),
     /// RMPADJUST on the VMSA returned this status (or `RMPADJUST_FAULTED`).
     VmsaAdjust(u64),
-    /// The vCPU is retired, and partition pages before `index` are revoked,
-    /// but revoking page `index` returned `status`. It and later pages keep
-    /// whatever access they had. The old VMSA page is still scrubbed and
-    /// handed back. If that fails too, this error is the one reported and
-    /// the VMSA page stays revoked, as for `VmsaRelease`.
-    PageRevoke { index: usize, status: u64 },
+    /// The vCPU is retired, but some partition pages may still be reachable
+    /// from a VMPL the revoke covers. Every page and every VMPL was tried,
+    /// and the pages that failed went to the caller's `on_held`
+    /// ([`retire_guest_vcpu_held`]). The old VMSA page is still scrubbed and
+    /// handed back. If that fails too, this error is the one reported, the
+    /// VMSA page stays revoked as for `VmsaRelease`, and
+    /// `RetireStats::vmsa_release_failed` says so.
+    PageRevoke(RevokeFailure),
     /// The vCPU is retired and every partition page revoked, but the old
     /// VMSA page was not handed back to the guest. Carries the RMPADJUST
     /// status, or 0 if the host maps the page read-only so it could not be
@@ -346,23 +356,44 @@ pub(crate) fn first_invalid_page(pages: &[PhysAddr]) -> Option<usize> {
     })
 }
 
-/// Revoke access to one 4K page for VMPL `from` and every VMPL below it,
-/// returning the first non-zero RMPADJUST status.
-///
-/// # Safety
-/// `vaddr` must map a guest page. Revoking guest access cannot affect SVSM
-/// memory safety, but a page another vCPU at one of those VMPLs is using
-/// will spin that vCPU on nested page faults until access returns.
-unsafe fn revoke_guest_page_status(vaddr: VirtAddr, from: u64) -> Result<(), u64> {
-    for vmpl in from..=RMPFlags::VMPL3.bits() {
-        let flags = RMPFlags::from_bits_truncate(vmpl) | RMPFlags::NONE;
-        // SAFETY: the caller guarantees vaddr maps a guest page.
-        match unsafe { rmp_adjust_status(vaddr, flags, PageSize::Regular) } {
-            0 => {}
-            status => return Err(status),
-        }
-    }
-    Ok(())
+/// Revoke `pages` for VMPL `vmpl` and every VMPL below it, handing the ones
+/// that failed to `on_held`. The caller holds `PVALIDATE_LOCK`, has checked
+/// every page with [`first_invalid_page`] under it, and flushes the TLB
+/// after dropping it. `key` is what an injected fault is keyed on.
+fn revoke_partition_pages_locked(
+    pages: &[PhysAddr],
+    vmpl: u64,
+    key: u64,
+    on_held: &mut dyn FnMut(PhysAddr),
+) -> (usize, Option<RevokeFailure>) {
+    #[cfg(not(feature = "parttest"))]
+    let _ = key;
+    revoke_pages_with(pages, on_held, |pa| {
+        let Ok(guard) = PerCPUPageMappingGuard::create_4k(pa) else {
+            return revoke_page_with(vmpl, |_| RMPADJUST_FAULTED);
+        };
+        let vaddr = guard.virt_addr();
+        fault_inject!(
+            PageRevoke @ key,
+            s => revoke_page_with(vmpl, |_| s),
+            revoke_page_with(vmpl, |v| {
+                fault_inject!(
+                    PageRevokeVmpl @ key,
+                    s => s,
+                    // SAFETY: the caller checked the page is a guest page
+                    // that is not a VMSA or calling area. Taking a VMPL's
+                    // access away cannot expose SVSM memory.
+                    unsafe {
+                        rmp_adjust_status(
+                            vaddr,
+                            RMPFlags::from_bits_truncate(v) | RMPFlags::NONE,
+                            PageSize::Regular,
+                        )
+                    }
+                )
+            })
+        )
+    })
 }
 
 /// The VMPL a retire targets: the VMSA page's own (`vmsa_vmpl`), which must
@@ -384,6 +415,38 @@ unsafe fn vmsa_page_vmpl(vaddr: VirtAddr) -> u64 {
             .read_volatile()
     };
     u64::from(raw)
+}
+
+/// Revoke partition pages a retire left reachable, for `vmpl` (the retire's
+/// `RetireStats::vmpl`) and every VMPL below it. The watchdog retries a
+/// slot's held pages with it after [`RetireError::PageRevoke`]. Every page
+/// and every VMPL is tried, and the pages that still fail go to `on_held`.
+///
+/// Errors: `InvalidTarget` for a `vmpl` outside 1 to 3, `InvalidPage` if a
+/// page is no longer a 4K guest page or has become a VMSA or calling area
+/// (then nothing is revoked, since the revoke would retire that VMSA), and
+/// `PageRevoke` if some pages still failed. `key` is what an injected fault
+/// is keyed on (the retired VMSA's GPA).
+pub(crate) fn revoke_partition_pages(
+    pages: &[PhysAddr],
+    vmpl: u64,
+    key: u64,
+    on_held: &mut dyn FnMut(PhysAddr),
+) -> Result<usize, RetireError> {
+    if !(1..=3).contains(&vmpl) {
+        return Err(RetireError::InvalidTarget);
+    }
+    let lock = PVALIDATE_LOCK.lock_write();
+    if let Some(i) = first_invalid_page(pages) {
+        return Err(RetireError::InvalidPage(i));
+    }
+    let (revoked, failure) = revoke_partition_pages_locked(pages, vmpl, key, on_held);
+    drop(lock);
+    flush_tlb_global_sync();
+    match failure {
+        None => Ok(revoked),
+        Some(f) => Err(RetireError::PageRevoke(f)),
+    }
 }
 
 /// Retire a guest vCPU at the VMPL its VMSA says (the guest VMPL for every
@@ -423,21 +486,47 @@ unsafe fn vmsa_page_vmpl(vaddr: VirtAddr) -> u64 {
 /// retired vCPU makes KVM refuse to run it and stops the VM, and the other
 /// CPUs wedge waiting on it otherwise.
 ///
+/// The page revoke tries every page and every VMPL even after one fails, so
+/// one bad page never leaves the pages after it reachable. The pages some
+/// VMPL may still reach then come back through
+/// [`retire_guest_vcpu_held`], and a caller can retry them with
+/// [`revoke_partition_pages`], as the watchdog does.
+///
 /// Partition pages are revoked at 4K. A page the guest validated as part of
-/// a 2M RMP entry returns FAIL_SIZEMISMATCH and is reported as
-/// [`RetireError::PageRevoke`].
+/// a 2M RMP entry returns FAIL_SIZEMISMATCH at every VMPL. It counts in
+/// `RevokeFailure::held` and `RevokeFailure::stuck`, and a retry cannot
+/// revoke it until the host splits the RMP entry.
 ///
 /// The stats come back with the error too, filled in as far as the call got.
 /// The watchdog (`protocols::watchdog`) calls it when a watched vCPU misses
 /// its deadline.
+#[cfg_attr(
+    not(feature = "parttest"),
+    expect(
+        dead_code,
+        reason = "parttest is the only caller until the CMVM monitor lands"
+    )
+)]
 pub(crate) fn retire_guest_vcpu(
     vmsa_pa: PhysAddr,
     pages: &[PhysAddr],
     opts: &RetireOptions,
 ) -> Result<RetireStats, (RetireError, RetireStats)> {
+    retire_guest_vcpu_held(vmsa_pa, pages, opts, &mut |_| {})
+}
+
+/// [`retire_guest_vcpu`], handing each partition page that some VMPL may
+/// still reach after the revoke to `on_held`, in order. That only happens
+/// with [`RetireError::PageRevoke`].
+pub(crate) fn retire_guest_vcpu_held(
+    vmsa_pa: PhysAddr,
+    pages: &[PhysAddr],
+    opts: &RetireOptions,
+    on_held: &mut dyn FnMut(PhysAddr),
+) -> Result<RetireStats, (RetireError, RetireStats)> {
     let t_start = rdtsc();
     let mut stats = RetireStats::default();
-    let res = retire_guest_vcpu_inner(vmsa_pa, pages, opts, &mut stats);
+    let res = retire_guest_vcpu_inner(vmsa_pa, pages, opts, &mut stats, on_held);
     stats.total_ticks = rdtsc() - t_start;
     match res {
         Ok(()) => Ok(stats),
@@ -450,6 +539,7 @@ fn retire_guest_vcpu_inner(
     pages: &[PhysAddr],
     opts: &RetireOptions,
     stats: &mut RetireStats,
+    on_held: &mut dyn FnMut(PhysAddr),
 ) -> Result<(), RetireError> {
     let t_start = rdtsc();
 
@@ -468,6 +558,8 @@ fn retire_guest_vcpu_inner(
         // SAFETY: the guard maps the whole VMSA page.
         retire_vmpl(opts, unsafe { vmsa_page_vmpl(g.virt_addr()) })?
     };
+    // At most 3, checked above.
+    stats.vmpl = vmpl as u8;
     // Destroying our own guest plane would leave this vCPU nothing to return
     // to, and KVM would stop the VM on the way back.
     if cpu_index == this_cpu().get_cpu_index() && vmpl == RMPFlags::GUEST_VMPL.bits() {
@@ -479,8 +571,8 @@ fn retire_guest_vcpu_inner(
         return Err(RetireError::InvalidPage(i));
     }
     let apic_id = PERCPU_AREAS.get_by_cpu_index(cpu_index).apic_id();
+    let npages = pages.len();
     // What a fault injected for this target is keyed on (parttest only).
-    #[cfg(feature = "parttest")]
     let key = u64::from(vmsa_pa);
 
     let destroy_vmpl = fault_inject!(
@@ -579,24 +671,12 @@ fn retire_guest_vcpu_inner(
         log::error!("retire: VMSA {vmsa_pa:#x} retired but not unregistered: {e:?}");
     }
 
-    let mut page_err = None;
-    for (i, pa) in pages.iter().enumerate() {
-        let res = PerCPUPageMappingGuard::create_4k(*pa)
-            .map_err(|_| RMPADJUST_FAULTED)
-            .and_then(|g| {
-                fault_inject!(
-                    PageRevoke @ key,
-                    s => Err(s),
-                    // SAFETY: the page was checked to be a guest page above.
-                    unsafe { revoke_guest_page_status(g.virt_addr(), vmpl) }
-                )
-            });
-        if let Err(status) = res {
-            page_err = Some(RetireError::PageRevoke { index: i, status });
-            break;
-        }
-        stats.pages_revoked += 1;
-    }
+    // Every page and every VMPL is tried, whatever fails, so one bad page
+    // never leaves the pages after it reachable. The pages were checked
+    // under this lock above.
+    let (revoked, page_failure) = revoke_partition_pages_locked(pages, vmpl, key, on_held);
+    stats.pages_revoked = revoked;
+    let page_err = page_failure.map(RetireError::PageRevoke);
 
     // The old VMSA holds the last register state of whatever ran there.
     // Scrub it before any guest VMPL can read it again. A page the host
@@ -650,6 +730,9 @@ fn retire_guest_vcpu_inner(
         }
         s => Err(RetireError::VmsaRelease(s)),
     };
+    if let Err(RetireError::VmsaRelease(s)) = release {
+        stats.vmsa_release_failed = Some(s);
+    }
 
     drop(guard);
     drop(lock);
@@ -661,10 +744,20 @@ fn retire_guest_vcpu_inner(
             vmsa_pa,
             cpu_index,
             apic_id,
-            pages.len(),
+            npages,
             stats,
             rdtsc() - t_start,
         );
+        if let Some(RetireError::PageRevoke(f)) = page_err {
+            log::warn!(
+                "retire: VMSA {vmsa_pa:#x}: {} of {npages} pages still reachable ({} need a split or other fix), VMPL mask {:#x}, first index {} status {:#x}",
+                f.held,
+                f.stuck,
+                f.vmpls,
+                f.index,
+                f.status
+            );
+        }
     }
 
     if let Some(e) = page_err {
