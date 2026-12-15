@@ -18,6 +18,8 @@ pub enum SevSnpError {
     FAIL_INPUT(u64),
     FAIL_PERMISSION(u64),
     FAIL_SIZEMISMATCH(u64),
+    /// RMPADJUST on a VMSA page that is in use. See [`RMPADJUST_FAIL_INUSE`].
+    FAIL_INUSE(u64),
     // Not a real error value, but we want to keep track of this,
     // especially for protocol-specific messaging
     FAIL_UNCHANGED(u64),
@@ -36,7 +38,8 @@ impl SevSnpError {
             Self::FAIL_INPUT(ret)
             | Self::FAIL_UNCHANGED(ret)
             | Self::FAIL_PERMISSION(ret)
-            | Self::FAIL_SIZEMISMATCH(ret) => *ret,
+            | Self::FAIL_SIZEMISMATCH(ret)
+            | Self::FAIL_INUSE(ret) => *ret,
         }
     }
 
@@ -46,6 +49,7 @@ impl SevSnpError {
             Self::FAIL_INPUT(_) => Self::FAIL_INPUT(vaddr),
             Self::FAIL_PERMISSION(_) => Self::FAIL_PERMISSION(vaddr),
             Self::FAIL_SIZEMISMATCH(_) => Self::FAIL_SIZEMISMATCH(vaddr),
+            Self::FAIL_INUSE(_) => Self::FAIL_INUSE(vaddr),
             Self::FAIL_UNCHANGED(_) => Self::FAIL_UNCHANGED(vaddr),
         }
     }
@@ -58,6 +62,7 @@ impl fmt::Display for SevSnpError {
             Self::FAIL_UNCHANGED(_) => write!(f, "FAIL_UNCHANGED"),
             Self::FAIL_PERMISSION(_) => write!(f, "FAIL_PERMISSION"),
             Self::FAIL_SIZEMISMATCH(_) => write!(f, "FAIL_SIZEMISMATCH"),
+            Self::FAIL_INUSE(_) => write!(f, "FAIL_INUSE"),
         }
     }
 }
@@ -255,6 +260,12 @@ bitflags::bitflags! {
     }
 }
 
+/// FAIL_INUSE (a VMSA page that is in use) is an error, not a panic. Every
+/// caller already takes a `Result`: `core_delete_vcpu` then leaves the VMSA
+/// registered and returns an error, so the guest can delete it again later.
+/// `VmsaPage::drop` still panics through its `expect`, so a VMSA page must
+/// only be dropped once its vCPU can no longer run.
+///
 /// # Safety
 /// The caller is required to ensure that conversion of the virtual address
 /// does not violate memory safety.  Memory safety could be affected if the
@@ -268,6 +279,7 @@ pub unsafe fn rmp_adjust(addr: VirtAddr, flags: RMPFlags, size: PageSize) -> Res
         RMPADJUST_FAULTED => Err(SevSnpError::FAIL_INPUT(1).into()),
         1 => Err(SevSnpError::FAIL_INPUT(ret).into()),
         2 => Err(SevSnpError::FAIL_PERMISSION(ret).into()),
+        RMPADJUST_FAIL_INUSE => Err(SevSnpError::FAIL_INUSE(ret).into()),
         6 => Err(SevSnpError::FAIL_SIZEMISMATCH(ret).into()),
         _ => {
             log::error!("RMPADJUST: Unexpected return value: {ret:#x}");
