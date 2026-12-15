@@ -157,7 +157,8 @@ const SVSM_REQ_PARTTEST_START_VCPU: u32 = 8;
 /// retry window in TSC ticks (0 for none). Out: rcx = slot index.
 const SVSM_REQ_PARTTEST_WATCHDOG_ARM: u32 = 9;
 /// One watchdog period (`watchdog::watchdog_tick`). Only the first vCPU that
-/// ticks may tick again. Out: rcx = armed slots checked, rdx = slots whose
+/// ticks may tick again, and a vCPU a live slot watches cannot be that first
+/// one (`WATCHDOG_ERR_NOT_WATCHDOG_CPU`). Out: rcx = armed slots checked, rdx = slots whose
 /// vCPU was retired in this tick (bitmask), r8 = VMPL0 ticks spent (bits
 /// 0-31) | slots that finished with an error (bitmask) << 32 | slots whose
 /// retire failed and is retried next tick (bitmask) << 48. A slot retired

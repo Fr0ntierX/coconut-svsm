@@ -265,7 +265,8 @@ pub(crate) enum WatchdogError {
     Full,
     /// No such slot, or it is not in a state the call accepts.
     BadSlot,
-    /// The tick came from a vCPU other than the watchdog vCPU.
+    /// The tick came from a vCPU other than the watchdog vCPU, or, before
+    /// there is one, from a vCPU a live slot watches.
     NotWatchdogCpu,
     /// The heartbeat could not be read when arming.
     Read(SvsmError),
@@ -651,6 +652,12 @@ pub(crate) fn watchdog_status(index: usize) -> Result<SlotStatus, WatchdogError>
     })
 }
 
+/// A live slot watches a vCPU with this CPU index, so that vCPU must not
+/// become the watchdog vCPU.
+fn tick_cpu_is_watched(slots: &[Slot], cpu: usize) -> bool {
+    slots.iter().any(|s| s.state.live() && s.cpu_index == cpu)
+}
+
 /// One reclaim attempt the tick runs outside the table lock.
 struct Attempt {
     index: usize,
@@ -707,6 +714,12 @@ pub(crate) fn watchdog_tick() -> Result<TickReport, WatchdogError> {
     {
         let mut wd = WATCHDOG.lock();
         match wd.tick_cpu {
+            // A watched vCPU must not become the watchdog vCPU. Its own
+            // reclaim would then be refused (a retire never targets the
+            // calling vCPU) and end Failed. Arm refuses the reverse.
+            None if tick_cpu_is_watched(&wd.slots, me) => {
+                return Err(WatchdogError::NotWatchdogCpu);
+            }
             None => wd.tick_cpu = Some(me),
             Some(cpu) if cpu != me => return Err(WatchdogError::NotWatchdogCpu),
             Some(_) => {}
@@ -1095,6 +1108,26 @@ mod tests {
             after_revoke_failure(held(1, 1), 0, 0, &P),
             AfterFailure::Held
         );
+    }
+
+    #[test]
+    fn a_watched_vcpu_cannot_become_the_tick_cpu() {
+        let mut slots = [const { Slot::free() }; WATCHDOG_SLOTS];
+        slots[3].state = SlotState::Armed;
+        slots[3].cpu_index = 5;
+        assert!(tick_cpu_is_watched(&slots, 5));
+        assert!(!tick_cpu_is_watched(&slots, 4));
+        slots[3].state = SlotState::Retrying(RetireError::NoMapping);
+        assert!(tick_cpu_is_watched(&slots, 5));
+        // A finished slot's vCPU is gone or no longer watched.
+        for s in [
+            SlotState::Reclaimed,
+            SlotState::Failed(RetireError::NoMapping),
+            SlotState::Held(RetireError::PageRevoke(held(1, 1))),
+        ] {
+            slots[3].state = s;
+            assert!(!tick_cpu_is_watched(&slots, 5));
+        }
     }
 
     #[test]
